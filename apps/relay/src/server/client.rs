@@ -96,6 +96,13 @@ pub type SendStreamMap = HashMap<String, Arc<Mutex<TransportSendStream>>>;
 pub type SendStreamLock = Arc<RwLock<SendStreamMap>>;
 pub type SendStreamList = Vec<SendStreamLock>;
 
+// Serializes creation and subgroup-header initialization for each logical stream.
+// A stream is added to `send_streams` only after its header has been written, so
+// readers can never observe a stream whose header is still being initialized.
+pub type SendStreamInitializerMap = HashMap<String, Arc<Mutex<()>>>;
+pub type SendStreamInitializerLock = Arc<RwLock<SendStreamInitializerMap>>;
+pub type SendStreamInitializerList = Vec<SendStreamInitializerLock>;
+
 // Per-request response channels, sharded like the send-stream map so a
 // register/lookup only locks one partition.
 pub type ResponseSenderMap = HashMap<u64, mpsc::UnboundedSender<ControlMessage>>;
@@ -116,6 +123,7 @@ pub(crate) struct MOQTClient {
   pub message_queue: Arc<RwLock<VecDeque<ControlMessage>>>, // the control messages the client has sent
   pub message_notify: Arc<Notify>, // notify when a new message is available
   pub send_streams: Arc<SendStreamList>,
+  send_stream_initializers: Arc<SendStreamInitializerList>,
 
   // Per-request response channels, keyed by the request's (downstream) request id
   // and sharded across partitions. A request stream registers its sender here so
@@ -154,8 +162,10 @@ impl MOQTClient {
     client_setup: Arc<Setup>,
   ) -> Self {
     let mut send_streams = Vec::with_capacity(SEND_STREAM_PARTITION_COUNT);
+    let mut send_stream_initializers = Vec::with_capacity(SEND_STREAM_PARTITION_COUNT);
     for _ in 0..SEND_STREAM_PARTITION_COUNT {
       send_streams.push(Arc::new(RwLock::new(HashMap::new())));
+      send_stream_initializers.push(Arc::new(RwLock::new(HashMap::new())));
     }
 
     let kbps = crate::server::config::AppConfig::load().write_kbps_limit;
@@ -177,6 +187,7 @@ impl MOQTClient {
       message_queue: Arc::new(RwLock::new(VecDeque::new())),
       message_notify: Arc::new(Notify::default()),
       send_streams: Arc::new(send_streams),
+      send_stream_initializers: Arc::new(send_stream_initializers),
       response_senders: Arc::new(
         (0..SEND_STREAM_PARTITION_COUNT)
           .map(|_| Arc::new(RwLock::new(HashMap::new())))
@@ -315,6 +326,33 @@ impl MOQTClient {
     self.send_streams[partition_index].clone()
   }
 
+  fn get_stream_initializer_map(&self, stream_id: &StreamId) -> SendStreamInitializerLock {
+    let partition_index = self.get_partition_index(stream_id);
+    self.send_stream_initializers[partition_index].clone()
+  }
+
+  async fn get_stream_initializer(&self, stream_id: &StreamId) -> Arc<Mutex<()>> {
+    let key = stream_id.get_stream_id().to_string();
+    let initializer_map = self.get_stream_initializer_map(stream_id);
+    let mut initializers = initializer_map.write().await;
+    initializers
+      .entry(key)
+      .or_insert_with(|| Arc::new(Mutex::new(())))
+      .clone()
+  }
+
+  async fn remove_stream_initializer(&self, stream_id: &StreamId, initializer: &Arc<Mutex<()>>) {
+    let key = stream_id.get_stream_id().to_string();
+    let initializer_map = self.get_stream_initializer_map(stream_id);
+    let mut initializers = initializer_map.write().await;
+    if initializers
+      .get(&key)
+      .is_some_and(|current| Arc::ptr_eq(current, initializer) && Arc::strong_count(current) == 2)
+    {
+      initializers.remove(&key);
+    }
+  }
+
   pub async fn get_stream(&self, stream_id: &StreamId) -> Option<Arc<Mutex<TransportSendStream>>> {
     let send_stream_map = self.get_stream_map(stream_id);
     let send_streams = send_stream_map.read().await;
@@ -328,42 +366,38 @@ impl MOQTClient {
     header_payload: Bytes,
     priority: i32, // Priority for the stream
   ) -> Result<Arc<Mutex<TransportSendStream>>> {
-    let send_stream = {
-      let send_stream_map = self.get_stream_map(stream_id);
-      let mut send_streams = send_stream_map.write().await;
-      match send_streams.entry(stream_id.get_stream_id().to_string()) {
-        std::collections::hash_map::Entry::Vacant(entry) => {
-          let send_stream = self
-            .connection
-            .open_uni()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to open send stream: {:?}", e))?;
+    let initializer = self.get_stream_initializer(stream_id).await;
+    let _initialization_guard = initializer.lock().await;
 
-          send_stream.set_priority(priority);
-          let s = Arc::new(Mutex::new(send_stream));
-          entry.insert(s.clone());
-          info!(
-            "open_stream | added send_stream to send streams ({}) connection_id: {}",
-            stream_id, self.connection_id
-          );
-          s
-        }
-        std::collections::hash_map::Entry::Occupied(s) => {
-          debug!(
-            "open_stream | Send stream for {} already exists connection_id: {}",
-            stream_id, self.connection_id
-          );
-          s.get().clone()
-        }
+    // Another task may have finished initialization while this task waited.
+    // Returning it here is what makes subgroup-header emission exactly once.
+    if let Some(send_stream) = self.get_stream(stream_id).await {
+      debug!(
+        "open_stream | Send stream for {} already initialized connection_id: {}",
+        stream_id, self.connection_id
+      );
+      return Ok(send_stream);
+    }
+
+    let send_stream = match self.connection.open_uni().await {
+      Ok(send_stream) => send_stream,
+      Err(e) => {
+        self
+          .remove_stream_initializer(stream_id, &initializer)
+          .await;
+        return Err(anyhow::anyhow!("Failed to open send stream: {:?}", e));
       }
     };
+    send_stream.set_priority(priority);
+    let send_stream = Arc::new(Mutex::new(send_stream));
 
     debug!(
       "open_stream |  writing to stream ({}) connection_id: {}",
       stream_id, self.connection_id
     );
 
-    // Write the header payload to the stream
+    // Write the header before publishing the stream in the map. Concurrent
+    // callers wait on the initializer and cannot write an object before it.
     match send_stream.lock().await.write_all(&header_payload).await {
       Ok(..) => {
         debug!(
@@ -377,10 +411,9 @@ impl MOQTClient {
           stream_id, self.connection_id
         );
 
-        // remove this from the streams
-        let send_stream_map = self.get_stream_map(stream_id);
-        let mut send_streams = send_stream_map.write().await;
-        send_streams.remove(&stream_id.get_stream_id().to_string());
+        self
+          .remove_stream_initializer(stream_id, &initializer)
+          .await;
 
         return Err(anyhow::anyhow!(
           "Failed to write header payload to send stream ({}): {:?} connection_id: {}",
@@ -390,6 +423,14 @@ impl MOQTClient {
         ));
       }
     };
+
+    let send_stream_map = self.get_stream_map(stream_id);
+    let mut send_streams = send_stream_map.write().await;
+    send_streams.insert(stream_id.get_stream_id().to_string(), send_stream.clone());
+    info!(
+      "open_stream | added initialized send_stream to send streams ({}) connection_id: {}",
+      stream_id, self.connection_id
+    );
 
     Ok(send_stream.clone())
   }
@@ -434,9 +475,16 @@ impl MOQTClient {
     &self,
     stream_id: &StreamId,
   ) -> Option<Arc<Mutex<TransportSendStream>>> {
+    let initializer = self.get_stream_initializer(stream_id).await;
+    let _initialization_guard = initializer.lock().await;
     let send_stream_map = self.get_stream_map(stream_id);
     let mut send_streams = send_stream_map.write().await;
-    send_streams.remove(stream_id.get_stream_id().as_str())
+    let removed = send_streams.remove(stream_id.get_stream_id().as_str());
+    drop(send_streams);
+    self
+      .remove_stream_initializer(stream_id, &initializer)
+      .await;
+    removed
   }
 
   /// Reset a data stream with an application error code (QUIC RESET_STREAM) and
