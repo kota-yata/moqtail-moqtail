@@ -145,6 +145,7 @@ pub(crate) struct MOQTClient {
   // Optional per-connection write rate limiter. All streams of this client share
   // the same bucket so they compete for bandwidth, exercising QUIC stream priority.
   rate_limiter: Option<Arc<Mutex<TokenBucket>>>,
+  priority_writer: super::priority_writer::PriorityWriter,
 }
 
 impl MOQTClient {
@@ -190,6 +191,7 @@ impl MOQTClient {
       subscriptions: TrackSubscriptionMap::new(),
       switch_context: SwitchContext::new(),
       rate_limiter,
+      priority_writer: Default::default(),
     }
   }
 
@@ -328,7 +330,7 @@ impl MOQTClient {
     header_payload: Bytes,
     priority: i32, // Priority for the stream
   ) -> Result<Arc<Mutex<TransportSendStream>>> {
-    let (send_stream, newly_created) = {
+    let (send_stream, header_guard) = {
       let send_stream_map = self.get_stream_map(stream_id);
       let mut send_streams = send_stream_map.write().await;
       match send_streams.entry(stream_id.get_stream_id().to_string()) {
@@ -341,28 +343,30 @@ impl MOQTClient {
 
           send_stream.set_priority(priority);
           let s = Arc::new(Mutex::new(send_stream));
+          // Reserve the first write before publishing the stream to other tasks.
+          let header_guard = s.clone().lock_owned().await;
           entry.insert(s.clone());
           info!(
             "open_stream | added send_stream to send streams ({}) connection_id: {}",
             stream_id, self.connection_id
           );
-          (s, true)
+          (s, Some(header_guard))
         }
         std::collections::hash_map::Entry::Occupied(s) => {
           debug!(
             "open_stream | Send stream for {} already exists connection_id: {}",
             stream_id, self.connection_id
           );
-          (s.get().clone(), false)
+          (s.get().clone(), None)
         }
       }
     };
 
     // A subgroup header belongs at the beginning of a stream and must be
     // written exactly once. A concurrent caller reuses the existing stream.
-    if !newly_created {
+    let Some(header_guard) = header_guard else {
       return Ok(send_stream);
-    }
+    };
 
     debug!(
       "open_stream |  writing to stream ({}) connection_id: {}",
@@ -370,7 +374,11 @@ impl MOQTClient {
     );
 
     // Write the header payload to the stream
-    match send_stream.lock().await.write_all(&header_payload).await {
+    match self
+      .priority_writer
+      .write_all_locked(header_guard, header_payload)
+      .await
+    {
       Ok(..) => {
         debug!(
           "open_stream |  wrote to stream ({}) connection_id: {}",
@@ -487,8 +495,7 @@ impl MOQTClient {
     }
 
     if let Some(s) = send_stream {
-      let mut stream = s.lock().await;
-      match stream.write_all(&object).await {
+      match self.priority_writer.write_all(s, object).await {
         Ok(..) => {}
         Err(e) => {
           if let TransportWriteError::ClosedOrStopped = &e {
@@ -496,12 +503,12 @@ impl MOQTClient {
               "write_stream_object | Send stream is closed or stopped ({})",
               stream_id.get_stream_id()
             );
-            drop(stream);
             // remove this from the streams
             let stream_map = self.get_stream_map(stream_id);
             let mut send_streams = stream_map.write().await;
             send_streams.remove(stream_id.get_stream_id().as_str());
           }
+          return Err(e.into());
         }
       };
       Ok(())

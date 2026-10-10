@@ -158,6 +158,21 @@ pub enum TransportSendStream {
 }
 
 impl TransportSendStream {
+  /// Cancellation-safe partial write, used when scheduling several streams.
+  pub async fn write(&mut self, buf: &[u8]) -> Result<usize, TransportWriteError> {
+    match self {
+      Self::WebTransport(s) => s.write(buf).await.map_err(Into::into),
+      Self::Quic(s) => s.write(buf).await.map_err(Into::into),
+    }
+  }
+
+  pub fn priority(&self) -> Result<i32, TransportWriteError> {
+    match self {
+      Self::WebTransport(s) => Ok(s.priority()),
+      Self::Quic(s) => s.priority().map_err(Into::into),
+    }
+  }
+
   pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportWriteError> {
     match self {
       Self::WebTransport(s) => s.write_all(buf).await.map_err(Into::into),

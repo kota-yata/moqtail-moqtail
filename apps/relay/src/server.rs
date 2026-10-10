@@ -19,6 +19,7 @@ mod errors;
 mod message_handlers;
 mod object_logger;
 mod prefix_subscription;
+mod priority_writer;
 mod seen_objects;
 mod session;
 mod session_context;

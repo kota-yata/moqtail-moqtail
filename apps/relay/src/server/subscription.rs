@@ -540,17 +540,10 @@ impl Subscription {
           }
         }
 
-        tokio::select! {
-          biased;
-          _ = instance.receive() => {
-            continue;
-          }
-          // TODO: implement max timeout here
-          // 5 second timeout to check if the subscription is still valid
-          _ = tokio::time::sleep(tokio::time::Duration::from_millis(5000)) => {
-            continue;
-          }
-        }
+        // Only waiting for a new event may time out. Cancelling receive() after
+        // dequeue can discard an in-flight header/object write and later send
+        // an end-of-group marker on an incomplete stream.
+        instance.receive().await;
       }
     });
 
@@ -894,7 +887,11 @@ impl Subscription {
       let Some(ref mut rx) = *event_rx_guard else {
         return;
       };
-      let event = rx.recv().await;
+      // recv() is cancellation-safe; handle_track_event() is not.
+      let event = match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+        Ok(event) => event,
+        Err(_) => return,
+      };
       let backlog = rx.len();
       (event, backlog)
     };

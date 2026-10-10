@@ -98,6 +98,29 @@ cargo run --bin client -- -c publish --server https://127.0.0.1:4433
 cargo run --bin client -- -c publish --server moqt://127.0.0.1:4433
 ```
 
+#### Shared priority queue
+
+The relay uses one `PriorityWriter` per subscriber connection to schedule
+subgroup headers and object writes before they enter QUIC. It uses the same
+stream priority assigned to Quinn, preserving Subscriber Priority, Publisher
+Priority, and group ordering. A request captures its stream priority when queued.
+
+The scheduler polls eligible writes in priority order, admitting at most 16 KiB
+per write attempt. It skips blocked streams, rotates equal-priority requests,
+and yields between successful writes so newly queued high-priority objects can
+preempt the remaining bytes of lower-priority objects. Quinn retains scheduling
+control over bytes already admitted to its send buffer.
+
+Each track waits until its write is fully admitted. Per-stream guards preserve
+header and object ordering, and cancellation resets the affected stream. Event
+timeouts apply only while waiting for the next track event, never during an
+in-flight write. Stream opening still uses `open_uni()` outside this queue, so
+the queue paces subsequent stream creation indirectly rather than prioritizing
+stream-credit allocation. Transport limits are unchanged.
+
+Run the queue's transport integration tests with
+`cargo test -p relay priority_writer::tests`.
+
 ## Getting Started
 
 ### Prerequisites
