@@ -35,14 +35,15 @@ use crate::model::data::subgroup_object::SubgroupObject;
 use crate::model::error::ParseError;
 use crate::model::property::object_property::validate_prior_gaps;
 use crate::transport::connection::{TransportReadError, TransportRecvStream, TransportSendStream};
-use tracing::{debug, error, info, trace};
+use tracing::{debug, error, info};
 
 type ObjectParseResult =
   Result<(Option<u64>, Option<FetchObjectContext>, Option<Object>), ParseError>;
 
 // Timeout for header and subsequent objects
 const DATA_STREAM_TIMEOUT: Duration = Duration::from_secs(15);
-const MTU_SIZE: usize = 1500; // Standard MTU size
+// A QUIC stream read can return data from many packets at once.
+const STREAM_READ_SIZE: usize = 64 * 1024;
 
 #[derive(Default)]
 struct FetchReadState {
@@ -331,7 +332,8 @@ impl RecvDataStream {
     notify: Arc<Notify>,
   ) -> Result<(), RecvDataStreamReadError> {
     let mut header_info = None;
-    let mut recv_buf = Box::new([0u8; MTU_SIZE]);
+    let mut recv_buf = vec![0u8; STREAM_READ_SIZE];
+    let mut parse_at = 1;
     let mut recv_bytes = BytesMut::new();
     let mut timeout_at = Instant::now() + DATA_STREAM_TIMEOUT;
 
@@ -339,78 +341,57 @@ impl RecvDataStream {
     let mut fetch_state = FetchReadState::default();
 
     loop {
-      let bytes_cursor = recv_bytes.clone().freeze();
-      if !recv_bytes.is_empty() && header_info.is_none() {
-        let is_fetch = recv_bytes[0] == FetchHeaderType::Type0x05 as u8;
-        header_info = Self::read_header(
-          bytes_cursor,
-          is_fetch,
-          is_closed.clone(),
-          pending_fetches.clone(),
-        )
-        .await
-        .map_err(|e| {
-          error!("Failed to parse header: {:?}", e);
-          RecvDataStreamReadError::ParseError(e)
-        })?;
-        let consumed = if let Some((consumed, _)) = header_info.clone() {
-          consumed
-        } else {
-          0
-        };
-        recv_bytes.advance(consumed);
-        *the_header_info.lock().await = Some(header_info.clone().unwrap().1.clone());
-      }
-
-      loop {
-        let bytes_cursor = recv_bytes.clone().freeze();
-        let mut consumed = 0;
-        if !recv_bytes.is_empty() {
-          let mut current_header = header_info.as_ref().unwrap().1.clone();
-          let (c, object_id, new_fetch_ctx) = Self::read_object(
-            bytes_cursor,
-            &mut current_header,
-            &the_header_info,
+      if recv_bytes.len() >= parse_at {
+        // Freeze once per batch. Cloning Bytes only shares the allocation, unlike
+        // cloning BytesMut, which copied the entire incomplete object on every read.
+        let mut batch = std::mem::take(&mut recv_bytes).freeze();
+        if header_info.is_none() {
+          let is_fetch = batch[0] == FetchHeaderType::Type0x05 as u8;
+          if let Some((consumed, header)) = Self::read_header(
+            batch.clone(),
+            is_fetch,
             is_closed.clone(),
-            objects.clone(),
-            &previous_object_id,
-            &mut fetch_state,
-            malformed_track.clone(),
+            pending_fetches.clone(),
           )
           .await
-          .map_err(|e| {
-            error!("Failed to parse object: {:?}", e);
-            RecvDataStreamReadError::ParseError(e)
-          })?;
+          .map_err(RecvDataStreamReadError::ParseError)?
+          {
+            batch.advance(consumed);
+            *the_header_info.lock().await = Some(header.clone());
+            header_info = Some(header);
+          }
+        }
 
-          // if consumed bytes is more than 0, it means we have a valid object
-          if c > 0 {
-            // The first object may have named the subgroup; every later object on
-            // this stream belongs to that same one.
-            if let Some(entry) = header_info.as_mut() {
-              entry.1 = current_header;
+        if let Some(header) = header_info.as_mut() {
+          while !batch.is_empty() {
+            let (consumed, object_id, new_fetch_ctx) = Self::read_object(
+              batch.clone(),
+              header,
+              &the_header_info,
+              is_closed.clone(),
+              objects.clone(),
+              &previous_object_id,
+              &mut fetch_state,
+              malformed_track.clone(),
+              &mut parse_at,
+            )
+            .await
+            .map_err(RecvDataStreamReadError::ParseError)?;
+            if consumed == 0 {
+              break;
             }
+            parse_at = 1;
             previous_object_id = object_id;
             if new_fetch_ctx.is_some() {
               fetch_state.prev_ctx = new_fetch_ctx;
             }
             notify.notify_waiters();
-            recv_bytes.advance(c);
+            batch.advance(consumed);
           }
-
-          consumed = c;
-
-          trace!(
-            "previous_object_id: {:?} object_id: {:?} consumed: {}",
-            previous_object_id, &object_id, consumed
-          );
         }
-        if consumed > 0 {
-          // We may have more data to parse, so continue reading objects
-          continue;
-        } else {
-          break;
-        }
+        // Reuse unique storage, or copy just the incomplete tail if a completed
+        // object still shares the batch. Never reserve an untrusted wire length.
+        recv_bytes = batch.into();
       }
 
       // Check if the stream is closed
@@ -547,6 +528,7 @@ impl RecvDataStream {
     previous_object_id: &Option<u64>,
     fetch_state: &mut FetchReadState,
     malformed_track: Arc<AtomicBool>,
+    parse_at: &mut usize,
   ) -> Result<(usize, Option<u64>, Option<FetchObjectContext>), ParseError> {
     if !bytes_cursor.is_empty() {
       let original_remaining = bytes_cursor.remaining();
@@ -638,8 +620,12 @@ impl RecvDataStream {
           }
           Ok((consumed, object_id, new_ctx))
         }
-        Err(ParseError::NotEnoughBytes { .. }) => {
-          trace!("Not enough bytes to parse the object, continuing to read...");
+        Err(ParseError::NotEnoughBytes {
+          needed, available, ..
+        }) => {
+          // The decoder reports the size of the incomplete field, not the
+          // entire object. Wait for its missing bytes before retrying.
+          *parse_at = original_remaining.saturating_add(needed.saturating_sub(available).max(1));
           Ok((0, None, None))
         }
         Err(e) => {
